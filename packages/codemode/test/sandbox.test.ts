@@ -237,6 +237,62 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(result.error.stack).toMatch(/codemode\.js:2/);
 		});
 
+		// #12510
+		it("includes a source excerpt and caret for parse errors", async () => {
+			const sandbox = createSandbox();
+
+			// Multi-line error includes the preceding context line and a caret under the column.
+			const multiLine = await sandbox.execute("const a = 1;\nconst b = 2;\nconst c = );\nreturn c;");
+			expect(multiLine.ok).toBe(false);
+			if (multiLine.ok) return;
+			expect(multiLine.error.stack).toContain("  2 | const b = 2;\n  3 | const c = );\n    |           ^");
+			expect(multiLine.error.stack).not.toContain("template literals interpolate");
+
+			// Line 1 subtracts the async wrapper prefix from the column in both stack and caret.
+			const lineOne = await sandbox.execute("const x = );");
+			expect(lineOne.ok).toBe(false);
+			if (lineOne.ok) return;
+			expect(lineOne.error.stack).toContain("codemode.js:1:11");
+			expect(lineOne.error.stack).toContain("  1 | const x = );\n    |           ^");
+
+			// Template literal with shell interpolation adds a one-line hint.
+			const templateShell = await sandbox.execute(`await tools.bash({command: \`echo \${PCT} \`date\`\`})`);
+			expect(templateShell.ok).toBe(false);
+			if (templateShell.ok) return;
+			expect(templateShell.error.stack).toContain("codemode.js:1:42");
+			expect(templateShell.error.stack).toContain(
+				`  1 | await tools.bash({command: \`echo \${PCT} \`date\`\`})\n    |                                          ^`,
+			);
+			expect(templateShell.error.stack).toContain(
+				`Hint: template literals interpolate \${...}; use a plain string or escape the $.`,
+			);
+
+			// Tab indentation is preserved in the caret prefix.
+			const tabbed = await sandbox.execute("const a = 1;\n\tconst b = );");
+			expect(tabbed.ok).toBe(false);
+			if (tabbed.ok) return;
+			expect(tabbed.error.stack).toContain("  1 | const a = 1;\n  2 | \tconst b = );\n    | \t          ^");
+
+			// EOF parse errors reaching the synthetic closing line clamp to the last user line.
+			const eofError = await sandbox.execute("const a = 1;\nconst s = `hello ${a");
+			expect(eofError.ok).toBe(false);
+			if (eofError.ok) return;
+			expect(eofError.error.stack).toContain(
+				"  1 | const a = 1;\n  2 | const s = `hello ${a\n    |                     ^",
+			);
+
+			// Long lines window around the offending column so the caret stays readable.
+			const longLine = await sandbox.execute(`const a = "${"x".repeat(300)}"; const b = );`);
+			expect(longLine.ok).toBe(false);
+			if (longLine.ok) return;
+			expect(longLine.error.stack).toContain("…");
+			expect(longLine.error.stack).toContain("const b = );");
+			const stackLines = longLine.error.stack?.split("\n") ?? [];
+			const sourceLine = stackLines.find((line) => line.includes("const b = );")) ?? "";
+			const caretLine = stackLines[stackLines.indexOf(sourceLine) + 1] ?? "";
+			expect(sourceLine.indexOf(")")).toBe(caretLine.indexOf("^"));
+		});
+
 		it("reports thrown errors with the script's line number", async () => {
 			const sandbox = createSandbox();
 			const result = await sandbox.execute("const a = 1;\nthrow new TypeError('boom ' + a)");

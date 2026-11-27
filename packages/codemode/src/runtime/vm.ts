@@ -144,10 +144,75 @@ function discardOutput(memory: { readonly buffer: ArrayBufferLike }) {
 	};
 }
 
-function describeException(error: JSException): string {
+const SCRIPT_FILENAME = "codemode.js";
+/** Shares line 1 with the script so reported line numbers match the script as written. */
+const SCRIPT_PREFIX = "(async (tools, console) => {";
+const MAX_EXCERPT_LINE_LENGTH = 160;
+const EXCERPT_HALF_WINDOW = MAX_EXCERPT_LINE_LENGTH / 2;
+const PARSE_LOCATION_PATTERN = /\bat codemode\.js:(\d+)(?::(\d+))?/;
+
+/**
+ * Formats the offending source line (plus one line of context before it) with a caret under the
+ * parse error column, so callers can locate syntax errors without counting characters by hand.
+ */
+function formatParseExcerpt(code: string, lineNumber: number, column: number | undefined): string | undefined {
+	if (code.length === 0 || lineNumber < 1) return undefined;
+	const lines = code.split(/\r\n|\r|\n/);
+	const targetLine = Math.min(lineNumber, lines.length);
+	const rawLine = lines[targetLine - 1];
+	const targetColumn = lineNumber > lines.length ? rawLine.length + 1 : column;
+	const gutterWidth = String(targetLine).length;
+	const out: string[] = [];
+
+	if (targetLine > 1) {
+		const prev = lines[targetLine - 2];
+		const displayPrev = prev.length > MAX_EXCERPT_LINE_LENGTH ? `${prev.slice(0, MAX_EXCERPT_LINE_LENGTH)}…` : prev;
+		out.push(`  ${String(targetLine - 1).padStart(gutterWidth)} | ${displayPrev}`);
+	}
+
+	let displayLine = rawLine;
+	let caretIndex = targetColumn !== undefined ? Math.min(Math.max(targetColumn - 1, 0), rawLine.length) : undefined;
+	if (rawLine.length > MAX_EXCERPT_LINE_LENGTH) {
+		const focus = caretIndex ?? 0;
+		const start = Math.max(0, Math.min(focus - EXCERPT_HALF_WINDOW, rawLine.length - MAX_EXCERPT_LINE_LENGTH));
+		const end = Math.min(rawLine.length, start + MAX_EXCERPT_LINE_LENGTH);
+		const leading = start > 0 ? "…" : "";
+		const trailing = end < rawLine.length ? "…" : "";
+		displayLine = `${leading}${rawLine.slice(start, end)}${trailing}`;
+		if (caretIndex !== undefined) caretIndex = leading.length + (caretIndex - start);
+	}
+
+	out.push(`  ${String(targetLine).padStart(gutterWidth)} | ${displayLine}`);
+	if (caretIndex !== undefined) {
+		const indent = displayLine.slice(0, caretIndex).replace(/[^\t]/g, " ");
+		out.push(`  ${" ".repeat(gutterWidth)} | ${indent}^`);
+	}
+	if (rawLine.includes("`") && (rawLine.includes("${") || rawLine.includes("$("))) {
+		out.push(`Hint: template literals interpolate \${...}; use a plain string or escape the $.`);
+	}
+	return out.join("\n");
+}
+
+function describeException(error: JSException, code: string): string {
 	const head = error.message ? `${error.name}: ${error.message}` : error.name;
-	const stack = error.stack?.trimEnd();
-	return JSON.stringify({ name: error.name, message: error.message, stack: stack ? `${head}\n${stack}` : head });
+	let stack = error.stack?.trimEnd();
+	let excerpt: string | undefined;
+	if (stack) {
+		const match = PARSE_LOCATION_PATTERN.exec(stack);
+		if (match) {
+			const line = Number(match[1]);
+			let column = match[2] !== undefined ? Number(match[2]) : undefined;
+			if (line === 1 && column !== undefined) {
+				column = Math.max(1, column - SCRIPT_PREFIX.length);
+				stack = stack.replace(PARSE_LOCATION_PATTERN, `at ${SCRIPT_FILENAME}:1:${column}`);
+			}
+			excerpt = formatParseExcerpt(code, line, column);
+		}
+	}
+	const parts = [head];
+	if (stack) parts.push(stack);
+	if (excerpt) parts.push(excerpt);
+	return JSON.stringify({ name: error.name, message: error.message, stack: parts.join("\n") });
 }
 
 /** Promise jobs run between two `shouldInterrupt` polls while draining the job queue. */
@@ -320,14 +385,12 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 			});
 		}
 
-		// The prefix shares the first line with the script so reported line numbers
-		// match the script as written.
 		let fn: JSValueHandle;
 		try {
-			fn = vm.evalCode(`(async (tools, console) => {${data.code}\n})`, "codemode.js");
+			fn = vm.evalCode(`${SCRIPT_PREFIX}${data.code}\n})`, SCRIPT_FILENAME);
 		} catch (error) {
 			if (!(error instanceof JSException)) throw error;
-			post({ type: "done", ok: false, error: describeException(error) });
+			post({ type: "done", ok: false, error: describeException(error, data.code) });
 			return session;
 		}
 		vm.callFunction(run, api, fn).dispose();
